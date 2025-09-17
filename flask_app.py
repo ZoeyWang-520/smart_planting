@@ -1,0 +1,315 @@
+import os
+import logging
+from datetime import datetime
+
+import pandas as pd
+from flask import Flask, jsonify, request, render_template, redirect, url_for
+from flask_cors import CORS
+from werkzeug.utils import secure_filename
+from sqlalchemy import create_engine, text
+import pytz
+
+import gspread
+import gspread.exceptions
+from google.oauth2 import service_account
+
+
+# -----------------------------
+# Model 層
+# -----------------------------
+class PlantModel:
+    def __init__(self, app, db_url='sqlite:///plant_data.db', gs_keyfile='smart-planting-468806-f5b899621000.json', fixed_sheet_id='1NoqaDFRS137ov8gOsbmlixzWhhwGj5EdfANvjotlv28'):
+        logging.basicConfig(level=logging.DEBUG)
+        self.app = app
+        self.engine = create_engine(db_url)
+        self.fixed_sheet_id = fixed_sheet_id.strip()
+        
+        # 修正：將 UPLOAD_FOLDER 設定為屬性
+        self.upload_folder = os.path.join(self.app.root_path, 'static', 'uploads')
+        os.makedirs(self.upload_folder, exist_ok=True)
+
+        # Google Sheets 設定
+        scope = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
+        creds = service_account.Credentials.from_service_account_file(gs_keyfile, scopes=scope)
+        self.client = gspread.authorize(creds)
+
+        # 初始化資料表
+        self.init_db()
+
+    def init_db(self):
+        logging.info("初始化資料庫...")
+        with self.engine.connect() as conn:
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS plants (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    photo_path TEXT,
+                    sheet_id TEXT,
+                    mac_address TEXT UNIQUE,
+                    reset_flag INTEGER DEFAULT 0
+                );
+            """))
+            conn.commit()
+            logging.info("資料表 'plants' 檢查/創建成功。")
+
+    def add_plant(self, name, photo_path, mac_address):
+        with self.engine.connect() as conn:
+            conn.execute(text("INSERT INTO plants (name, photo_path, sheet_id, mac_address) VALUES (:name, :photo_path, :sheet_id, :mac_address)"),
+                         {"name": name, "photo_path": photo_path, "sheet_id": self.fixed_sheet_id, "mac_address": mac_address})
+            conn.commit()
+    
+    def get_plant_by_mac(self, mac_address):
+        with self.engine.connect() as conn:
+            return conn.execute(text("SELECT * FROM plants WHERE mac_address=:mac_address"), {"mac_address": mac_address}).first()
+
+    def get_all_plants(self):
+        with self.engine.connect() as conn:
+            result = conn.execute(text("SELECT id, name, photo_path, sheet_id, mac_address FROM plants ORDER BY id DESC;"))
+            return [{"id": r.id, "name": r.name, "photo_path": r.photo_path, "sheet_id": r.sheet_id, "mac_address": r.mac_address} for r in result]
+
+    def get_plant_by_id(self, plant_id):
+        with self.engine.connect() as conn:
+            return conn.execute(text("SELECT * FROM plants WHERE id=:id"), {"id": plant_id}).first()
+
+    def update_plant(self, plant_id, name, photo_file):
+        with self.engine.connect() as conn:
+            plant = self.get_plant_by_id(plant_id)
+            if not plant:
+                raise ValueError("找不到植物")
+
+            photo_path = plant.photo_path
+            if photo_file and photo_file.filename:
+                # 如果有舊照片且位於上傳資料夾，則刪除
+                if photo_path and photo_path.startswith('/static/uploads/'):
+                    old_photo_filename = os.path.basename(photo_path)
+                    old_photo_path = os.path.join(self.upload_folder, old_photo_filename)
+                    if os.path.exists(old_photo_path):
+                        os.remove(old_photo_path)
+                        logging.info(f"已刪除舊照片: {old_photo_path}")
+
+                # 儲存新照片
+                filename = secure_filename(photo_file.filename)
+                file_path = os.path.join(self.upload_folder, filename)
+                photo_file.save(file_path)
+                photo_path = f"/static/uploads/{filename}"
+
+            # 更新資料庫
+            conn.execute(text("UPDATE plants SET name = :name, photo_path = :photo_path WHERE id = :id"),
+                         {"name": name, "photo_path": photo_path, "id": plant_id})
+            conn.commit()
+            logging.info(f"植物 ID {plant_id} 的資料已更新。")
+
+    def delete_plant(self, plant_id):
+        plant = self.get_plant_by_id(plant_id)
+        if not plant:
+            return False, "找不到植物"
+        with self.engine.connect() as conn:
+            conn.execute(text("DELETE FROM plants WHERE id=:id"), {"id": plant_id})
+            conn.commit()
+        return True, plant
+
+    def create_worksheet(self, identifier):
+        try:
+            sheet = self.client.open_by_key(self.fixed_sheet_id)
+            try:
+                sheet.worksheet(identifier)
+                logging.warning(f"工作表 '{identifier}' 已存在，不重複創建。")
+                return True
+            except gspread.exceptions.WorksheetNotFound:
+                ws = sheet.add_worksheet(title=identifier, rows="100", cols="20")
+                ws.insert_row(["時間", "環境溫度", "環境濕度", "土壤濕度", "光照度"], index=1)
+                return True
+        except gspread.exceptions.APIError as e:
+            logging.error(f"Google Sheets API Error: {e}")
+            return False
+    
+    def get_plant_data(self, sheet_id, worksheet_name, start_date=None, end_date=None):
+        try:
+            sheet = self.client.open_by_key(sheet_id)
+            all_values = sheet.values_get(f"{worksheet_name}!A:Z")
+            values = all_values.get('values', [])
+            if not values or len(values) < 2:
+                return []
+            
+            headers = [h.strip() for h in values[0]]
+            rows = values[1:]
+            df = pd.DataFrame(rows, columns=headers)
+            
+            numeric_cols = ["環境溫度", "環境濕度", "土壤濕度", "光照度"]
+            for col in numeric_cols:
+                df[col] = pd.to_numeric(df[col], errors='coerce')
+            
+            taipei_tz = pytz.timezone('Asia/Taipei')
+            df["時間"] = pd.to_datetime(df["時間"], format="%Y/%m/%d-%H:%M:%S", errors="coerce")
+            df = df.dropna(subset=["時間"])
+            df["時間"] = df["時間"].dt.tz_localize(taipei_tz, ambiguous='infer')
+            df["時間"] = df["時間"].dt.tz_convert('UTC')
+
+            if start_date and end_date:
+                start_date_utc = pd.to_datetime(start_date, utc=True)
+                end_date_utc = pd.to_datetime(end_date, utc=True)
+                
+                df_time_utc = df['時間'].dt.tz_convert('UTC')
+                filtered_df = df[(df_time_utc >= start_date_utc) & (df_time_utc <= end_date_utc)].copy()
+                logging.info(f"過濾後的資料筆數: {len(filtered_df)}")
+                return filtered_df.to_dict(orient="records")
+            
+            else:
+                latest_data = df.sort_values(by='時間', ascending=False).head(100).to_dict(orient="records")
+                logging.info(f"回傳最新 {len(latest_data)} 筆資料。")
+                return latest_data
+
+        except Exception as e:
+            logging.error(f"取得植物資料錯誤: {e}")
+            return []
+
+# -----------------------------
+# Controller 層
+# -----------------------------
+class PlantController:
+    def __init__(self, app, model: PlantModel):
+        self.app = app
+        self.model = model
+        CORS(self.app)
+        self.register_routes()
+        # 新增：儲存 ESP 指令的暫存區
+        self.device_commands = {}
+
+    def register_routes(self):
+        @self.app.route('/')
+        def home():
+            plants = self.model.get_all_plants()
+            return render_template('index.html', plants=plants)
+
+        @self.app.route('/editPlant')
+        def edit_plant_page():
+            plant_id = request.args.get('id')
+            if not plant_id:
+                return redirect(url_for('home'))
+            return render_template('editPlant.html')
+        
+        @self.app.route('/history')
+        def history():
+            return render_template('history.html')
+
+        @self.app.route('/api/register_device', methods=['POST'])
+        def api_register_device():
+            try:
+                data = request.json
+                mac_address = data.get('mac_address')
+                plant_name = data.get('name', '未命名植物')
+
+                if not mac_address:
+                    return jsonify({"error": "MAC 地址不能為空"}), 400
+
+                if self.model.get_plant_by_mac(mac_address):
+                    return jsonify({"success": True, "message": "裝置已配對。"})
+                
+                if not self.model.create_worksheet(mac_address):
+                    return jsonify({"error": "無法建立 Google Sheets 工作表"}), 500
+                
+                photo_path = 'https://via.placeholder.com/150'
+                self.model.add_plant(plant_name, photo_path, mac_address)
+                
+                return jsonify({"success": True, "message": "裝置配對成功！"})
+            
+            except Exception as e:
+                logging.error(f"裝置配對錯誤: {e}")
+                return jsonify({"error": str(e)}), 500
+
+        @self.app.route('/api/plant/<int:plant_id>', methods=['GET'])
+        def api_get_plant(plant_id):
+            plant = self.model.get_plant_by_id(plant_id)
+            if not plant:
+                return jsonify({"error": "找不到植物"}), 404
+            return jsonify({
+                "id": plant.id,
+                "name": plant.name,
+                "photo_path": plant.photo_path,
+                "sheet_id": plant.sheet_id,
+                "mac_address": plant.mac_address
+            })
+        
+        @self.app.route('/api/update_plant/<int:plant_id>', methods=['POST'])
+        def api_update_plant(plant_id):
+            try:
+                name = request.form.get('plant_name')
+                file = request.files.get('plant_photo')
+                
+                if not name:
+                    return jsonify({"error": "植物名稱不能為空"}), 400
+                
+                self.model.update_plant(plant_id, name, file)
+                
+                return jsonify({"success": True, "message": "植物資料已成功更新！"})
+            except Exception as e:
+                logging.error(f"更新植物錯誤: {e}")
+                return jsonify({"error": str(e)}), 500
+
+        @self.app.route('/api/data/<plant_id>', methods=['GET'])
+        def get_plant_data(plant_id):
+            plant = self.model.get_plant_by_id(plant_id)
+            if not plant:
+                return jsonify({"error": "找不到植物"}), 404
+            
+            start_iso = request.args.get('start')
+            end_iso = request.args.get('end')
+            
+            start_date = datetime.fromisoformat(start_iso.replace('Z', '+00:00')) if start_iso else None
+            end_date = datetime.fromisoformat(end_iso.replace('Z', '+00:00')) if end_iso else None
+            
+            logging.info(f"API 請求的 plant_id: {plant_id}, start_date: {start_date}, end_date: {end_date}")
+            
+            data = self.model.get_plant_data(plant.sheet_id, plant.mac_address, start_date=start_date, end_date=end_date)
+            return jsonify({"data": data})
+
+        @self.app.route('/api/delete_plant/<int:plant_id>', methods=['POST'])
+        def delete_plant(plant_id):
+            success, plant = self.model.delete_plant(plant_id)
+            if not success:
+                return jsonify({"error": plant}), 404
+            return jsonify({"success": True, "message": f"已刪除植物 {plant.name}"})
+
+# ---------------------------
+# ⚡ UNO 閾值控制 API
+# ---------------------------
+        @self.app.route('/api/set_threshold', methods=['POST'])
+        def set_threshold():
+            try:
+                data = request.get_json()
+                mac_address = data.get("mac_address")
+                caseswitch = data.get("case")
+                value = data.get("value")
+
+                if not mac_address or caseswitch is None or value is None:
+                    return jsonify({"error": "缺少參數"}), 400
+
+                self.device_commands[mac_address] = {
+                    "case": int(caseswitch),
+                    "value": int(value)
+                }
+                return jsonify({
+                    "message": f"已設定指令給 {mac_address}",
+                    "command": self.device_commands[mac_address]
+                }), 200
+            except Exception as e:
+                return jsonify({"error": str(e)}), 500
+
+        @self.app.route('/api/get_command/<mac_address>', methods=['GET'])
+        def get_command(mac_address):
+            if mac_address in self.device_commands:
+                command = self.device_commands.pop(mac_address)
+                return jsonify({"has_command": True, "command": command})
+            else:
+                return jsonify({"has_command": False})
+
+
+
+# -----------------------------
+# 啟動應用程式
+# -----------------------------
+if __name__ == '__main__':
+    app = Flask(__name__)
+    model = PlantModel(app)
+    controller = PlantController(app, model)
+    controller.app.run(debug=True, host='0.0.0.0', port=5000)
